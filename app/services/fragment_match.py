@@ -60,9 +60,26 @@ class Fragments:
     marks: list[str] = field(default_factory=list)      # 저자기호처럼 보이는 짧은 조각
 
 
+_FULL_CALL = re.compile(r"^(?:[A-Za-z]{1,2}\s+)?[0-9OoIl|]{3}(?:[.,·][0-9OoIl|]+)?\s+\S")
+
+
+def _split_call_lines(texts: list[str]) -> list[str]:
+    """한 줄에 청구기호가 통째로 읽힌 조각('811.36 김66냉 c.2')은 칸별 조각으로 나눈다.
+    '004 602'처럼 분류번호가 띄어 읽힌 것은 그대로 둔다."""
+    out = []
+    for raw in texts:
+        text = (raw or "").strip()
+        tokens = text.split()
+        if _FULL_CALL.match(text) and not (len(tokens) == 2 and tokens[1].isdigit()):
+            out += tokens
+        else:
+            out.append(raw)
+    return out
+
+
 def parse_fragments(texts: list[str]) -> Fragments:
     f = Fragments()
-    for raw in texts:
+    for raw in _split_call_lines(texts):
         text = (raw or "").strip()
         if not text:
             continue

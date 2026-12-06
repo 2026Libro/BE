@@ -42,6 +42,30 @@ class ShelfOrderStatus(StrEnum):
     OUT_OF_PLACE = "OUT_OF_PLACE"    # 엉뚱한 책 (앞뒤 책과 분류번호 앞 3자리가 다름)
     UNIDENTIFIED = "UNIDENTIFIED"    # 청구기호를 알 수 없어 검사에서 뺌 (식별 실패, 후보가 서로 다른 책)
     DUPLICATE = "DUPLICATE"          # 겹쳐 찍힌 사진에서 앞 사진과 같은 책 (한 권으로 보고 검사에서 뺌)
+    IN_PLACE = "IN_PLACE"            # 엉뚱한 책은 아님 (분류번호 흐름에 맞음). 순서는 근거가 부족해 검사하지 않음
+
+
+class UnidentifiedReason(StrEnum):
+    """흐름 검사에서 UNIDENTIFIED로 둔 이유. 재관측 대상을 고를 때 쓴다."""
+
+    NO_MATCH = "NO_MATCH"                        # DB에서 후보를 못 찾음
+    AMBIGUOUS = "AMBIGUOUS"                      # 후보가 서로 다른 책이고 점수 차가 작음
+    LOW_OCR_CONFIDENCE = "LOW_OCR_CONFIDENCE"    # AI가 low_ocr_confidence로 표시했고 식별 근거가 약함
+    # 아래 3개: AI 정식 결과에서 기준 미달로 판정에서 뺀 책 (check_scope=NONE, 팀 합의 2026-12-06)
+    NO_AI_CANDIDATE = "NO_AI_CANDIDATE"                    # AI가 식별 후보(점수·청구기호 후보)를 내지 못함
+    LOW_IDENTIFICATION_SCORE = "LOW_IDENTIFICATION_SCORE"  # AI 식별 점수가 OUT_OF_PLACE_MIN_SCORE 미만
+    CLASSIFICATION_MISMATCH = "CLASSIFICATION_MISMATCH"    # 사진에서 읽은 분류번호와 후보 청구기호의 분류(강목)가 다름
+
+
+class CheckScope(StrEnum):
+    """AI 정식 결과(result.books)의 책 1권을 흐름 검사에 어디까지 쓸지 (팀 합의 2026-12-06, 시연용).
+
+    엉뚱한 책 검사는 분류번호만 맞으면 되고, 순서 검사는 저자기호·권차까지 정확해야 해서 기준을 나눈다.
+    """
+
+    ORDER = "ORDER"   # AI order_check_eligible=true → 엉뚱한 책 + 순서 검사
+    PLACE = "PLACE"   # 식별 점수 ≥ OUT_OF_PLACE_MIN_SCORE, 읽은 분류번호와 후보 분류번호 일치 → 엉뚱한 책 검사만
+    NONE = "NONE"     # 기준 미달 → 미확인 (회색, 재촬영 대상)
 
 
 class ResultBadge(StrEnum):
@@ -141,6 +165,16 @@ class OcrStatus(StrEnum):
     PROCESSING = "PROCESSING"    # AI가 처리 중
     DONE = "DONE"                # 결과를 받아 책마다 관측을 만듦
     FAILED = "FAILED"            # AI 호출 실패 또는 결과 형식 오류 (관리자가 다시 시도 가능)
+
+
+class OcrErrorType(StrEnum):
+    """FAILED 사유 종류. 통신 오류와 AI 분석 실패를 구분한다 (2026-12-05)."""
+
+    AI_CONNECTION = "AI_CONNECTION"              # AI 서버 연결 실패·시간 초과
+    AI_HTTP_ERROR = "AI_HTTP_ERROR"              # AI 서버가 HTTP 오류(4xx·5xx)로 응답
+    AI_INVALID_RESPONSE = "AI_INVALID_RESPONSE"  # 응답이 JSON이 아니거나 형식이 다르거나 다른 사진의 결과
+    AI_ANALYSIS_FAILED = "AI_ANALYSIS_FAILED"    # AI가 응답은 했지만 분석 실패라고 알림 (status FAILED 등)
+    RESULT_SAVE_FAILED = "RESULT_SAVE_FAILED"    # 결과는 받았지만 백엔드 저장 실패
 
 
 class ScanSessionStatus(StrEnum):

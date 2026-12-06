@@ -321,8 +321,8 @@ def result_badge(row: VerificationResult) -> ResultBadge:
         return ResultBadge.OUT_OF_ORDER
     if row.location_verdict is LocationVerdict.NORMAL:
         return ResultBadge.NORMAL
-    if row.sequence_status is ShelfOrderStatus.IN_ORDER:
-        return ResultBadge.NORMAL   # 등록 칸은 몰라도 청구기호 흐름상 제자리
+    if row.sequence_status in (ShelfOrderStatus.IN_ORDER, ShelfOrderStatus.IN_PLACE):
+        return ResultBadge.NORMAL   # 등록 칸은 몰라도 청구기호 흐름상 제자리 (IN_PLACE: 분류 흐름상 제자리)
     return ResultBadge.LOCATION_UNDETERMINED  # IDENTIFIED·CANDIDATE_ONLY인데 위치 판정 불가
 
 
@@ -362,9 +362,19 @@ def _superseded_by_expr():
     )
 
 
-def _to_read(row: VerificationResult, title: str | None, superseded_by: int | None) -> VerificationRead:
+def _anchors(db: Session, observation_ids) -> dict[str, str]:
+    """관측 ID → AI anchor_id (AI 정식 결과에서 온 관측만)."""
+    ids = {i for i in observation_ids if i}
+    if not ids:
+        return {}
+    rows = db.execute(select(Observation.id, Observation.raw_payload).where(Observation.id.in_(ids)))
+    return {oid: payload["anchor_id"] for oid, payload in rows if (payload or {}).get("anchor_id")}
+
+
+def _to_read(row: VerificationResult, title: str | None, superseded_by: int | None,
+             anchor_id: str | None = None) -> VerificationRead:
     return VerificationRead(
-        id=row.id, scan_session_id=row.scan_session_id, observation_id=row.observation_id,
+        id=row.id, scan_session_id=row.scan_session_id, observation_id=row.observation_id, anchor_id=anchor_id,
         book_copy_id=row.book_copy_id, title=title, identification_status=row.identification_status,
         location_verdict=row.location_verdict, observation_status=row.observation_status,
         workflow_status=row.workflow_status, sequence_status=row.sequence_status, badge=result_badge(row), registered_slot_id=row.registered_slot_id,
@@ -402,7 +412,8 @@ def list_verifications(
         stmt = stmt.where(superseded_by.is_(None))
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = db.execute(stmt.order_by(VerificationResult.id.desc()).limit(limit).offset(offset)).all()
-    return [_to_read(row, title, sup) for row, title, sup in rows], total
+    anchors = _anchors(db, (row.observation_id for row, _, _ in rows))
+    return [_to_read(row, title, sup, anchors.get(row.observation_id)) for row, title, sup in rows], total
 
 
 def get_verification(db: Session, verification_id: int) -> VerificationRead:
@@ -411,4 +422,4 @@ def get_verification(db: Session, verification_id: int) -> VerificationRead:
     if found is None:
         raise AppError(ErrorCode.NOT_FOUND, f"검증 결과 {verification_id}를 찾을 수 없습니다.", status_code=404)
     row, title, sup = found
-    return _to_read(row, title, sup)
+    return _to_read(row, title, sup, _anchors(db, [row.observation_id]).get(row.observation_id))

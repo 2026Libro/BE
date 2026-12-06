@@ -10,6 +10,7 @@ from typing import Annotated
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, computed_field, model_validator
 
+from app.core.enums import CheckScope, UnidentifiedReason
 from app.core.ids import BookCopyId, ObservationId, RobotId, ScanSessionId, ShelfId, SlotId, slot_belongs_to_shelf
 from app.schemas.common import UtcDatetime
 
@@ -54,6 +55,17 @@ class ObservationCreate(BaseModel):
         default_factory=list, max_length=30,
         description="OCR이 책 1권에서 읽은 글자 조각들 (라벨 줄·제목 일부·띠지 숫자 등, 순서 무관). "
                     "book_copy_id·candidates가 없으면 백엔드가 이것으로 매칭 (call_number_text로 못 찾을 때도)")
+    uncertain: bool = Field(default=False, description="AI가 인식이 불확실하다고 판단했는지")
+    uncertain_reasons: list[Annotated[str, Field(max_length=50)]] = Field(
+        default_factory=list, max_length=10, description="불확실 이유 (low_ocr_confidence, no_title_text 등)")
+    check_scope: CheckScope | None = Field(
+        default=None, description="흐름 검사 범위 (백엔드가 AI 정식 결과에서 정함): ORDER 순서까지 / PLACE 엉뚱한 책만 / "
+                                  "NONE 미확인. 없으면 예전 방식(모든 식별 책으로 순서·엉뚱한 책 검사)")
+    check_scope_reason: UnidentifiedReason | None = Field(
+        default=None, description="check_scope=NONE인 이유: NO_AI_CANDIDATE / LOW_IDENTIFICATION_SCORE / "
+                                  "CLASSIFICATION_MISMATCH")
+    anchor_id: str | None = Field(default=None, max_length=64,
+                                  description="AI 분석 결과(result.books[])의 anchor_id. 분석 화면과 검수 결과를 잇는 값")
     confidence: Confidence
     candidates: list[Candidate] = Field(default_factory=list, max_length=20)
     reobservation_of: ObservationId | None = None
@@ -111,6 +123,11 @@ class ObservationRead(BaseModel):
     call_number_text: str | None = Field(description="AI가 OCR로 읽은 청구기호 원문")
     title_text: str | None = Field(description="AI가 OCR로 읽은 서명 원문")
     text_fragments: list[str] = Field(description="AI가 OCR로 읽은 글자 조각들 원문")
+    uncertain: bool = Field(description="AI가 인식이 불확실하다고 판단했는지")
+    uncertain_reasons: list[str] = Field(description="불확실 이유 (low_ocr_confidence, no_title_text 등)")
+    anchor_id: str | None = Field(default=None, description="AI 분석 결과(result.books[])의 anchor_id")
+    check_scope: str | None = Field(default=None, description="흐름 검사 범위 ORDER / PLACE / NONE")
+    check_scope_reason: str | None = Field(default=None, description="check_scope=NONE인 이유")
     reported_book_copy_id: str | None
     match_method: str | None
     detection_confidence: float

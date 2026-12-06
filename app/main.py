@@ -21,6 +21,7 @@ from app.routers import (
     dashboard,
     health,
     observations,
+    ocr_match,
     robots,
     scan_images,
     scan_sessions,
@@ -59,6 +60,7 @@ app.include_router(call_ranges.router)
 app.include_router(scan_sessions.router)
 app.include_router(scan_images.router)
 app.include_router(observations.router)
+app.include_router(ocr_match.router)
 app.include_router(verifications.router)
 app.include_router(robots.router)
 app.include_router(tasks.router)

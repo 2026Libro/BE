@@ -51,8 +51,10 @@ class Settings(BaseSettings):
     # [가정] AI OCR 서버 주소. 비워 두면 백엔드가 AI를 부르지 않고, AI가 POST /scan-images/{id}/ocr-result로
     # 결과를 보내 줄 때까지 사진이 PENDING으로 남는다. 요청·응답 형식은 docs/ai-integration.md 참고.
     ai_ocr_url: str = ""
-    ai_ocr_api_key: str = ""                 # AI 서버가 요구하면 X-API-Key 헤더로 보냄
-    ai_ocr_timeout_seconds: float = 120.0    # 실제 OCR이 사진 1장에 약 30초 (2026-11-16 측정)
+    ai_ocr_api_key: str = ""                 # AI 서버 테스트 토큰 (Authorization: Bearer 헤더로 보냄)
+    ai_ocr_timeout_seconds: float = 600.0    # AI 통합 분석(OCR·영역 분할·식별)이 120초를 넘기도 함 (2026-12-05)
+    ai_ocr_busy_retry_seconds: float = 180.0  # AI가 503 busy(동시 분석 1건)면 이 시간까지 간격을 두고 다시 요청
+    out_of_place_min_score: float = 0.8      # [가정·시연용 2026-12-06] 엉뚱한 책 검사에 쓸 AI 식별 점수 최소값 (확률 아님)
     max_image_bytes: int = 20 * 1024 * 1024  # 업로드 사진 최대 크기
     ocr_default_detection: float = 0.9       # [가정] AI가 책등 탐지 신뢰도를 안 주면 쓰는 값
 

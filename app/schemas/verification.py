@@ -7,6 +7,7 @@ from app.core.enums import (
     ObservationStatus,
     ResultBadge,
     ShelfOrderStatus,
+    UnidentifiedReason,
     WorkflowStatus,
 )
 from app.schemas.common import UtcDatetime
@@ -18,6 +19,7 @@ class VerificationRead(BaseModel):
     id: int
     scan_session_id: str
     observation_id: str | None        # 미관측 결과면 null
+    anchor_id: str | None = None      # AI 분석 결과(result.books[])의 anchor_id. 분석 화면의 책 영역과 연결
     book_copy_id: str | None          # 복본을 확정하지 못했으면 null
     title: str | None                 # book_copy_id의 도서 제목. 복본 미확정이면 null
     identification_status: IdentificationStatus | None
@@ -51,15 +53,26 @@ class UnobservedCheckResult(BaseModel):
 class SlotOrderBook(BaseModel):
     order: int = Field(description="사진 안 왼쪽부터 순번 (AI가 보낸 값)")
     observation_id: str
+    anchor_id: str | None = Field(default=None, description="AI 분석 결과(result.books[])의 anchor_id")
     book_copy_id: str | None = Field(description="식별된 복본. 같은 책의 복본 중 어느 것인지 모르면 null")
     call_number: str | None = Field(description="비교에 쓴 청구기호. 복본을 모르면 복본 기호(c.N)를 뗀 값")
     title: str | None
     bbox: list[int] | None
     status: ShelfOrderStatus
+    uncertain: bool = Field(default=False, description="AI가 인식이 불확실하다고 판단했는지")
+    uncertain_reasons: list[str] = Field(default_factory=list,
+                                         description="불확실 이유 (low_ocr_confidence, no_title_text 등)")
+    unidentified_reason: UnidentifiedReason | None = Field(
+        default=None, description="UNIDENTIFIED일 때 이유: NO_MATCH / AMBIGUOUS / LOW_OCR_CONFIDENCE / "
+                                  "기준 미달로 판정 제외(check_scope=NONE)면 NO_AI_CANDIDATE / LOW_IDENTIFICATION_SCORE / "
+                                  "CLASSIFICATION_MISMATCH")
     neighbors: list[str] = Field(default_factory=list,
                                  description="이탈한 책이면 흐름상 앞·뒤 책의 청구기호 (판단 근거)")
     duplicate_of: str | None = Field(default=None,
                                      description="DUPLICATE면 같은 책으로 본 앞 사진의 관측 ID")
+    check_scope: str | None = Field(default=None,
+                                    description="흐름 검사 범위: ORDER 순서까지 검사 / PLACE 엉뚱한 책만 검사(IN_PLACE) / "
+                                                "NONE 기준 미달(UNIDENTIFIED). null이면 예전 방식")
     inferred: bool = Field(default=False,
                            description="후보가 여러 책이라 못 정했는데, 앞뒤 책 순서에 맞는 후보로 추정한 청구기호면 true")
 

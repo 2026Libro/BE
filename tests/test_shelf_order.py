@@ -303,3 +303,82 @@ def test_no_inference_when_no_candidate_fits(client, shelf_env):
     books = order_check(client, shelf_env)["images"][0]["books"]
     assert (books[1]["status"], books[1]["inferred"]) == ("UNIDENTIFIED", False)
     assert (books[3]["call_number"], books[3]["inferred"]) == ("811.16 김55ㄷ", False)   # 원래 규칙대로 1등 책
+
+
+# ---------- 4. AI 불확실 표시 (uncertain_reasons별 처리, 2026-12-01 AI 담당자와 합의) ----------
+
+LOW = {"uncertain": True, "uncertain_reasons": ["low_ocr_confidence"]}
+
+
+def test_low_ocr_confidence_with_weak_evidence_is_held_not_out_of_place(client, shelf_env):
+    #  김54 → (330.9 후보 0.75, 글자 신뢰도 낮음) → 김542 → (330.9 후보 0.95, 글자 신뢰도 낮음) → 김55
+    #       → (후보 없음) → (823·330.9 후보 동점, 앞뒤 어디에도 안 맞음) → 박1
+    observe(client, shelf_env, 1, "EM9800001")
+    observe(client, shelf_env, 2, candidates=[("EM9800007", 0.75)], **LOW)
+    observe(client, shelf_env, 3, "EM9800003")
+    observe(client, shelf_env, 4, candidates=[("EM9800007", 0.95)], **LOW)
+    observe(client, shelf_env, 5, "EM9800004")
+    observe(client, shelf_env, 6)
+    observe(client, shelf_env, 7, candidates=[("EM9800005", 0.8), ("EM9800007", 0.8)])
+    observe(client, shelf_env, 8, "EM9800006")
+    books = order_check(client, shelf_env)["images"][0]["books"]
+    assert [(b["status"], b["unidentified_reason"]) for b in books] == [
+        ("IN_ORDER", None),
+        ("UNIDENTIFIED", "LOW_OCR_CONFIDENCE"),   # 근거가 약하면 오배가로 보지 않고 보류 (재관측 대상)
+        ("IN_ORDER", None),
+        ("OUT_OF_PLACE", None),                   # 글자 신뢰도가 낮아도 매칭 근거가 강하면 판단
+        ("IN_ORDER", None),
+        ("UNIDENTIFIED", "NO_MATCH"),
+        ("UNIDENTIFIED", "AMBIGUOUS"),
+        ("IN_ORDER", None)]
+    assert (books[1]["uncertain"], books[1]["uncertain_reasons"]) == (True, ["low_ocr_confidence"])
+    assert books[1]["call_number"] is None
+
+
+def test_low_ocr_confidence_needs_margin_over_other_book(client, shelf_env):
+    # 1등 점수가 높아도(0.95) 다른 책 후보(0.93)와 차이가 작으면 보류. 앞뒤 책으로 추정하지도 않는다
+    observe(client, shelf_env, 1, "EM9800001")
+    observe(client, shelf_env, 2, candidates=[("EM9800007", 0.95), ("EM9800003", 0.93)], **LOW)
+    observe(client, shelf_env, 3, "EM9800004")
+    books = order_check(client, shelf_env)["images"][0]["books"]
+    assert [(b["status"], b["unidentified_reason"], b["inferred"]) for b in books] == [
+        ("IN_ORDER", None, False), ("UNIDENTIFIED", "LOW_OCR_CONFIDENCE", False), ("IN_ORDER", None, False)]
+
+
+def test_no_title_text_is_judged_by_call_number_and_copy_left_open(client, shelf_env):
+    observe(client, shelf_env, 1, "EM9800001")
+    # 제목은 못 읽었지만 청구기호로 같은 책 복본 2권(김54ㄱ, 김54ㄱ c.2)까지 좁힘 → 책 단위로 판단, 복본은 보류
+    observe(client, shelf_env, 2, candidates=[("EM9800001", 0.7), ("EM9800002", 0.7)],
+            uncertain=True, uncertain_reasons=["no_title_text"])
+    observe(client, shelf_env, 3, candidates=[("EM9800007", 0.7)], uncertain=True, uncertain_reasons=["no_title_text"])
+    observe(client, shelf_env, 4, "EM9800006")
+    books = order_check(client, shelf_env)["images"][0]["books"]
+    assert [(b["book_copy_id"], b["call_number"], b["status"]) for b in books] == [
+        ("EM9800001", "811.16 김54ㄱ", "IN_ORDER"),
+        (None, "811.16 김54ㄱ", "IN_ORDER"),       # 복본 미확정: 책 단위 청구기호로 판단
+        (None, "330.9 박12ㄱ", "OUT_OF_PLACE"),
+        ("EM9800006", "811.16 박1ㄱ", "IN_ORDER")]
+
+
+def test_unidentified_reason_is_kept_for_reobservation(client, shelf_env):
+    observe(client, shelf_env, 1, "EM9800001")
+    observe(client, shelf_env, 2, candidates=[("EM9800007", 0.6)], **LOW)
+    observe(client, shelf_env, 3, "EM9800006")
+    client.post(f"/scan-sessions/{shelf_env['session_id']}/finish", json={"status": "COMPLETED"},
+                headers=shelf_env["robot"])
+    res = client.post(f"/scan-sessions/{shelf_env['session_id']}/analysis-complete", headers=shelf_env["ai"])
+    assert res.status_code == 200 and res.json()["out_of_place_count"] == 0, res.text
+    page = client.get("/verifications", params={"scan_session_id": shelf_env["session_id"],
+                                                "observation_status": "OBSERVED", "limit": 100}).json()
+    held = [v for v in page["items"] if v["sequence_status"] == "UNIDENTIFIED"]
+    assert len(held) == 1 and "흐름 검사 미확인: LOW_OCR_CONFIDENCE" in held[0]["note"]
+
+
+def test_copy_order_is_not_judged(client, shelf_env):
+    # 실제 HW 사진(2026-12-01): '구64ㅇ c.2' 다음에 복본 미확정 '구64ㅇ'이 와서 순서 오류로 잘못 잡혔던 경우
+    observe(client, shelf_env, 1, "EM9800002")                                          # 김54ㄱ c.2
+    observe(client, shelf_env, 2, candidates=[("EM9800001", 0.8), ("EM9800002", 0.8)])  # 김54ㄱ (복본 미확정)
+    observe(client, shelf_env, 3, "EM9800001")                                          # 김54ㄱ (c.1)
+    observe(client, shelf_env, 4, "EM9800003")
+    books = order_check(client, shelf_env)["images"][0]["books"]
+    assert [b["status"] for b in books] == ["IN_ORDER"] * 4

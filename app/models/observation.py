@@ -9,6 +9,7 @@ from app.core.enums import (
     IdentificationStatus,
     LocationVerdict,
     ObservationStatus,
+    OcrErrorType,
     OcrStatus,
     ScanSessionStatus,
     ShelfOrderStatus,
@@ -56,6 +57,14 @@ class ScanImage(Base):
     ocr_error: Mapped[str | None] = mapped_column(String(500))
     book_count: Mapped[int | None]                             # OCR이 찾은 책 수
     ocr_completed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    # ---- 2026-12-05 BE 정식 통신 구조: 분석 상태·AI 원본 결과·부분 재촬영 ----
+    ocr_error_type: Mapped[OcrErrorType | None] = mapped_column(enum_type(OcrErrorType))
+    analysis_started_at: Mapped[datetime | None] = mapped_column(UtcDateTime)   # AI에 보낸 시각
+    # AI 응답 본문 그대로 (result.books·rescan 포함). 백엔드가 점수·좌표·재촬영 판단을 바꾸지 않는다.
+    ai_response: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    capture_round: Mapped[int] = mapped_column(default=1, server_default="1")  # 1 = 최초 촬영, 2부터 재촬영
+    parent_image_id: Mapped[str | None] = mapped_column(ForeignKey("scan_images.id"), index=True)  # 재촬영 기준 사진
+    rescan_request_id: Mapped[str | None] = mapped_column(String(64))  # 기준 사진 rescan.requests[].request_id
 
 
 class Observation(Base):
@@ -104,6 +113,30 @@ class Observation(Base):
     @property
     def text_fragments(self) -> list[str]:
         return (self.raw_payload or {}).get("text_fragments") or []
+
+    # AI가 판단한 인식 불확실 여부와 이유 (2026-12-01 추가, 그 전 관측은 false·[])
+    @property
+    def uncertain(self) -> bool:
+        return bool((self.raw_payload or {}).get("uncertain"))
+
+    @property
+    def uncertain_reasons(self) -> list[str]:
+        return (self.raw_payload or {}).get("uncertain_reasons") or []
+
+    @property
+    def check_scope(self) -> str | None:
+        """흐름 검사 범위 ORDER / PLACE / NONE (AI 정식 결과, 2026-12-06). 예전 관측은 None."""
+        return (self.raw_payload or {}).get("check_scope")
+
+    @property
+    def check_scope_reason(self) -> str | None:
+        """check_scope=NONE인 이유 (UnidentifiedReason 값)."""
+        return (self.raw_payload or {}).get("check_scope_reason")
+
+    @property
+    def anchor_id(self) -> str | None:
+        """AI 분석 결과(result.books[])의 anchor_id. 분석 화면의 책 영역과 이 관측을 잇는다."""
+        return (self.raw_payload or {}).get("anchor_id")
 
 
 class ObservationCandidate(Base):

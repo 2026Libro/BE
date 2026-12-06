@@ -130,7 +130,10 @@ def test_ai_pushes_result_when_backend_does_not_call_ai(client, env):
     assert res.status_code == 200 and res.json()["ocr_status"] == "DONE", res.text
     page = client.get("/verifications", params={"scan_session_id": env["session_id"], "limit": 100}).json()
     assert "OUT_OF_PLACE" in {v["sequence_status"] for v in page["items"]}      # 마지막 사진 OCR 때 분석 완료
-    assert client.post(f"/scan-images/{image['id']}/ocr-result", json=OCR, headers=env["ai"]).status_code == 409
+    # 같은 결과 재전송(AI가 응답을 못 받아 다시 보냄)은 그대로 200, 다른 결과로 덮어쓰기는 409
+    assert client.post(f"/scan-images/{image['id']}/ocr-result", json=OCR, headers=env["ai"]).status_code == 200
+    other = {"books": OCR["books"][:1]}
+    assert client.post(f"/scan-images/{image['id']}/ocr-result", json=other, headers=env["ai"]).status_code == 409
 
 
 def test_ai_failure_is_recorded_and_admin_can_retry(client, env, monkeypatch):
@@ -182,19 +185,25 @@ def test_request_ocr_sends_photo_and_reads_json(tmp_path, monkeypatch):
     from types import SimpleNamespace
     sent = {}
 
-    def fake_post(url, content, headers, params, timeout):
-        sent.update(url=url, content=content, headers=headers, params=params, timeout=timeout)
+    def fake_post(url, files, data, headers, timeout):
+        sent.update(url=url, files=files, data=data, headers=headers, timeout=timeout)
         return httpx.Response(200, json=OCR, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx, "post", fake_post)
     path = tmp_path / "a.png"
     path.write_bytes(png())
     settings = get_settings().model_copy(update={"ai_ocr_url": "http://ai.test/ocr", "ai_ocr_api_key": "k1"})
-    image = SimpleNamespace(id="IMG-1", scan_session_id="SCAN-1", slot_id="S-01-01", content_type="image/png")
+    from datetime import datetime
+    image = SimpleNamespace(id="IMG-1", scan_session_id="SCAN-1", slot_id="S-01-01", content_type="image/png",
+                            captured_at=datetime(2026, 12, 5, 7, 0), capture_round=2,
+                            parent_image_id="IMG-0", rescan_request_id="R1")
     assert ai_ocr.request_ocr(settings, image, path) == OCR
-    assert sent["headers"] == {"Content-Type": "image/png", "X-API-Key": "k1"}
-    assert sent["params"] == {"image_id": "IMG-1", "scan_session_id": "SCAN-1", "slot_id": "S-01-01"}
-    assert sent["content"][:4] == b"\x89PNG" and sent["timeout"] == 120.0
+    assert sent["headers"] == {"Authorization": "Bearer k1"}          # AI 서버 테스트 토큰
+    assert sent["data"] == {"image_ref": "IMG-1", "image_id": "IMG-1", "scan_session_id": "SCAN-1",
+                            "slot_id": "S-01-01", "captured_at": "2026-12-05T07:00:00+00:00", "capture_round": "2",
+                            "parent_image_id": "IMG-0", "rescan_request_id": "R1"}   # 사진 ID + 식별 정보
+    name, body, ctype = sent["files"]["file"]                           # multipart file 필드
+    assert (name, body[:4], ctype, sent["timeout"]) == ("a.png", b"\x89PNG", "image/png", 600.0)
 
     monkeypatch.setattr(httpx, "post", lambda url, **_: httpx.Response(500, text="boom", request=httpx.Request("POST", url)))
     with pytest.raises(ai_ocr.OcrCallError, match="응답 500"):
@@ -213,3 +222,35 @@ def test_robot_opens_its_own_session(client, env):
     assert client.post("/scan-sessions", json={"robot_id": "R980", "shelf_id": "S-01"},
                        headers=env["ai"]).status_code == 403      # AI 키로는 못 엶
     assert client.post("/scan-sessions", json={"robot_id": "R980", "shelf_id": "S-01"}).status_code == 401
+
+
+# ---------- AI 서버 형식 (2026-11-30 AI 담당자와 정함): multipart 요청, groups/items 응답 ----------
+
+GROUPS = {"image_ref": "IMG-x", "groups": [
+    {"order": b["order"], "bbox": [v + 0.4 for v in b["bbox"]], "uncertain": False, "uncertain_reasons": [],
+     "items": [f if isinstance(f, dict) else {"text": f} for f in b["fragments"]]} for b in OCR["books"]]}
+
+
+def test_groups_response_goes_through_pipeline(client, env, monkeypatch):
+    groups = {"groups": [dict(g) for g in GROUPS["groups"]]}     # image_ref는 call_ocr가 따로 검사
+    groups["groups"][1].update(uncertain=True, uncertain_reasons=["no_title_text"])
+    monkeypatch.setattr(ai_ocr, "request_ocr", lambda *_: groups)
+    image = upload(client, env)
+    assert client.get(f"/scan-images/{image['id']}").json()["ocr_status"] == "DONE"
+    shown = books(client, env)
+    assert [b["bbox"][0] for b in shown] == [100, 190, 270]                 # 소수 좌표는 정수 픽셀로
+    # AI의 불확실 표시는 DB에 남고 화면 API(order-check, 관측 상세)로 나온다
+    assert [(b["uncertain"], b["uncertain_reasons"]) for b in shown] == [
+        (False, []), (True, ["no_title_text"]), (False, [])]
+    obs = client.get(f"/observations/{shown[1]['observation_id']}").json()
+    assert (obs["uncertain"], obs["uncertain_reasons"], obs["text_fragments"]) == (
+        True, ["no_title_text"], ["330.9", "박12ㄱ"])                          # OCR 원문도 그대로
+
+
+def test_call_ocr_rejects_result_for_another_photo(monkeypatch):
+    import httpx
+    monkeypatch.setattr(httpx, "post", lambda url, **_: httpx.Response(
+        200, json={"image_ref": "IMG-2", "groups": []}, request=httpx.Request("POST", url)))
+    settings = get_settings().model_copy(update={"ai_ocr_url": "http://ai.test/ocr"})
+    with pytest.raises(ai_ocr.OcrCallError, match="다른 사진"):
+        ai_ocr.call_ocr(settings, b"\x89PNG", "p1.png", "image/png", "IMG-1")
