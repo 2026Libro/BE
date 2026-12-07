@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     ai_ocr_timeout_seconds: float = 600.0    # AI 통합 분석(OCR·영역 분할·식별)이 120초를 넘기도 함 (2026-12-05)
     ai_ocr_busy_retry_seconds: float = 180.0  # AI가 503 busy(동시 분석 1건)면 이 시간까지 간격을 두고 다시 요청
     out_of_place_min_score: float = 0.8      # [가정·시연용 2026-12-06] 엉뚱한 책 검사에 쓸 AI 식별 점수 최소값 (확률 아님)
+    # [가정 2026-12-07] AI 통합 분석 (최초 촬영 + 재촬영 결과를 칸 단위로 합침). 비어 있으면 BE가 자동으로 부르지 않는다
+    ai_merge_url: str = ""
+    max_rescan_rounds: int = 2               # 최초 촬영 1회 + 추가 촬영 최대 회차 (AI 제안 초기값, 실험 후 조정)
     max_image_bytes: int = 20 * 1024 * 1024  # 업로드 사진 최대 크기
     ocr_default_detection: float = 0.9       # [가정] AI가 책등 탐지 신뢰도를 안 주면 쓰는 값
 

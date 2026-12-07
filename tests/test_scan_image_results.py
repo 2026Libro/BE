@@ -347,3 +347,65 @@ def test_ai_pushes_analysis_result(client, env):
     a = analysis(client, other["id"])
     assert (a["ocr_status"], a["ocr_error_type"]) == ("FAILED", "AI_ANALYSIS_FAILED")
     assert "도서 영역 분할 실패" in a["ocr_error"]
+
+
+def test_new_pipeline_fields_requires_review_and_recovered_regions(client, env, monkeypatch):
+    """AI 독립 객체 검출·누락 영역 복구 (AI 요청 2026-12-07).
+
+    requires_review=true 또는 place_check_eligible=false면 점수가 높아도 판정 제외, 복구 영역(R001)은 A001과 같은 줄에서
+    spatial_order(이미지상 좌우 순서)로 정렬, holding_confirmed=false면 book_copy_id를 확정 복본으로 쓰지 않는다."""
+    def item(anchor, spatial, call, score, source="OCR_ANCHOR", **flags):
+        return {"anchor_id": anchor, "spatial_order": spatial, "order": 7 - spatial, "source": source,
+                "call_number_candidate": call, "identification_score": score, "bbox": [spatial * 100, 40, 80, 600],
+                **flags}
+    body = {"result": {"coverage_verified": True, "books": [   # 일부러 뒤섞어 보냄, order는 거꾸로
+        item("R002", 5, "811.16 박1ㄱ", 0.97, "HYBRID_RECOVERY", place_check_eligible=True, order_check_eligible=False,
+             holding_confirmed=False, book_copy_id="EM9800006", requires_review=False,
+             verified_call_number="811.16 박1ㄱ"),
+        item("R003", 6, "811.16 김55ㄷ", 0.99, "HYBRID_RECOVERY", place_check_eligible=True,
+             order_check_eligible=True, verified_classification=None, verified_call_number=None, book_copy_id=None),
+        item("A001", 1, "811.16 김54ㄱ c.2", 0.96, place_check_eligible=True, order_check_eligible=True,
+             holding_confirmed=True, book_copy_id="EM9800002"),
+        item("A002", 3, "330.9 박12ㄱ", 0.95, place_check_eligible=False, order_check_eligible=False),
+        item("R001", 2, "330.9 박12ㄱ", 0.99, "HYBRID_RECOVERY", place_check_eligible=True, order_check_eligible=True,
+             requires_review=True),
+        item("A003", 4, "811.16 김55ㄷ", 0.95, place_check_eligible=True, order_check_eligible=True,
+             holding_confirmed=True, book_copy_id="EM9800004"),
+    ]}}
+    ai_returns(monkeypatch, env, lambda image: {**body, "image_ref": image.id})
+    image = upload(client, env)
+    shown = books(client, env)
+    assert [(b["order"], b["anchor_id"], b["status"], b["check_scope"]) for b in shown] == [
+        (1, "A001", "IN_ORDER", "ORDER"), (2, "R001", "UNIDENTIFIED", "NONE"), (3, "A002", "UNIDENTIFIED", "NONE"),
+        (4, "A003", "IN_ORDER", "ORDER"), (5, "R002", "IN_PLACE", "PLACE"), (6, "R003", "UNIDENTIFIED", "NONE")]
+    assert shown[5]["unidentified_reason"] == "NO_VERIFIED_VALUE"   # 검증 값이 모두 null → 후보값으로 대체하지 않음
+    assert (shown[4]["call_number"], shown[4]["book_copy_id"]) == ("811.16 박1ㄱ", None)   # 복본 미확정 → 검증 청구기호만
+    assert [b["unidentified_reason"] for b in shown[1:3]] == ["REQUIRES_REVIEW", "AI_NOT_ELIGIBLE"]
+
+
+    found = {d["anchor_id"]: d for d in client.get(f"/scan-images/{image['id']}/detected-books").json()}
+    assert set(found) == {"A001", "A002", "A003", "R001", "R002", "R003"}
+    assert (found["R001"]["source"], found["R001"]["requires_review"], found["R001"]["spatial_order"]) == (
+        "HYBRID_RECOVERY", True, 2)
+    assert (found["A001"]["source"], found["A001"]["requires_review"]) == ("OCR_ANCHOR", None)
+    assert analysis(client, image["id"])["coverage_verified"] is True
+
+
+@pytest.mark.parametrize("flags, scope, reason", [
+    ({"requires_review": True, "order_check_eligible": True, "place_check_eligible": True}, "NONE", "REQUIRES_REVIEW"),
+    ({"order_check_eligible": True, "place_check_eligible": False}, "NONE", "AI_NOT_ELIGIBLE"),
+    ({"order_check_eligible": True, "place_check_eligible": True}, "ORDER", None),
+    ({"order_check_eligible": False, "place_check_eligible": True}, "PLACE", None),
+    ({"order_check_eligible": True, "place_check_eligible": None}, "NONE", "AI_NOT_ELIGIBLE"),   # 새 형식: true만 검사
+    ({"order_check_eligible": True, "place_check_eligible": True, "verified_call_number": None},
+     "PLACE", None),                                                      # 분류기호만 검증 → 엉뚱한 책 검사만
+    ({"place_check_eligible": True, "verified_call_number": None, "verified_classification": None},
+     "NONE", "NO_VERIFIED_VALUE"),                                        # 후보값(call)으로 대체하지 않음
+    ({"order_check_eligible": False}, "PLACE", None),                     # 이전 형식: 점수 0.9 ≥ 0.8
+    ({"requires_review": False, "identification_score": 0.5}, "NONE", "LOW_IDENTIFICATION_SCORE"),
+])
+def test_scope_rules(flags, scope, reason):
+    from app.services.check_scope import scope_of
+    item = {"identification_score": 0.9, "verified_call_number": "811.16 김54ㄱ", "verified_classification": "811.16"}
+    got = scope_of({**item, **flags}, "811.16 김54ㄱ", get_settings())
+    assert (got[0], got[1]) == (scope, reason)

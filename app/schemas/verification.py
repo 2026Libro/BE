@@ -52,8 +52,9 @@ class UnobservedCheckResult(BaseModel):
 
 class SlotOrderBook(BaseModel):
     order: int = Field(description="사진 안 왼쪽부터 순번 (AI가 보낸 값)")
-    observation_id: str
+    observation_id: str | None = Field(description="검수 관측 ID. 통합 도서가 최초 촬영 관측과 연결되지 않으면 null")
     anchor_id: str | None = Field(default=None, description="AI 분석 결과(result.books[])의 anchor_id")
+    track_id: str | None = Field(default=None, description="통합 결과 기준이면 AI book_track_id (세션 안 통합 도서)")
     book_copy_id: str | None = Field(description="식별된 복본. 같은 책의 복본 중 어느 것인지 모르면 null")
     call_number: str | None = Field(description="비교에 쓴 청구기호. 복본을 모르면 복본 기호(c.N)를 뗀 값")
     title: str | None
@@ -66,6 +67,9 @@ class SlotOrderBook(BaseModel):
         default=None, description="UNIDENTIFIED일 때 이유: NO_MATCH / AMBIGUOUS / LOW_OCR_CONFIDENCE / "
                                   "기준 미달로 판정 제외(check_scope=NONE)면 NO_AI_CANDIDATE / LOW_IDENTIFICATION_SCORE / "
                                   "CLASSIFICATION_MISMATCH")
+    place_basis: str | None = Field(default=None,
+                                    description="OUT_OF_PLACE의 판단 근거. FLOW = 주변 청구기호 흐름 기준 '의심' "
+                                                "(칸별 배치 기준으로 확정한 오배가가 아님)")
     neighbors: list[str] = Field(default_factory=list,
                                  description="이탈한 책이면 흐름상 앞·뒤 책의 청구기호 (판단 근거)")
     duplicate_of: str | None = Field(default=None,
@@ -79,7 +83,9 @@ class SlotOrderBook(BaseModel):
 
 class SlotOrderImage(BaseModel):
     image_ref: str
-    image_url: str | None = Field(description="이 사진 조회 경로 (GET /observations/{id}/image)")
+    image_url: str | None = Field(description="이 사진 조회 경로 (GET /observations/{id}/image). 통합 결과 묶음이면 null")
+    merge_result_id: str | None = Field(default=None,
+                                        description="통합 결과 기준 묶음이면 통합 결과 ID (image_ref = 'MERGE:{id}')")
     image_width: int | None
     image_height: int | None
     out_of_order_count: int

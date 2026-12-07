@@ -62,10 +62,12 @@ class ObservationCreate(BaseModel):
         default=None, description="흐름 검사 범위 (백엔드가 AI 정식 결과에서 정함): ORDER 순서까지 / PLACE 엉뚱한 책만 / "
                                   "NONE 미확인. 없으면 예전 방식(모든 식별 책으로 순서·엉뚱한 책 검사)")
     check_scope_reason: UnidentifiedReason | None = Field(
-        default=None, description="check_scope=NONE인 이유: NO_AI_CANDIDATE / LOW_IDENTIFICATION_SCORE / "
-                                  "CLASSIFICATION_MISMATCH")
+        default=None, description="check_scope=NONE인 이유 (UnidentifiedReason)")
     anchor_id: str | None = Field(default=None, max_length=64,
                                   description="AI 분석 결과(result.books[])의 anchor_id. 분석 화면과 검수 결과를 잇는 값")
+    verified_call_number: str | None = Field(
+        default=None, max_length=200,
+        description="AI가 검증한 청구기호(없으면 검증된 분류기호). 복본을 확정하지 못했을 때 흐름 검사에 이 값만 쓴다")
     confidence: Confidence
     candidates: list[Candidate] = Field(default_factory=list, max_length=20)
     reobservation_of: ObservationId | None = None
@@ -128,6 +130,7 @@ class ObservationRead(BaseModel):
     anchor_id: str | None = Field(default=None, description="AI 분석 결과(result.books[])의 anchor_id")
     check_scope: str | None = Field(default=None, description="흐름 검사 범위 ORDER / PLACE / NONE")
     check_scope_reason: str | None = Field(default=None, description="check_scope=NONE인 이유")
+    verified_call_number: str | None = Field(default=None, description="AI가 검증한 청구기호 (또는 분류기호)")
     reported_book_copy_id: str | None
     match_method: str | None
     detection_confidence: float

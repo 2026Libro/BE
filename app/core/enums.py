@@ -55,6 +55,35 @@ class UnidentifiedReason(StrEnum):
     NO_AI_CANDIDATE = "NO_AI_CANDIDATE"                    # AI가 식별 후보(점수·청구기호 후보)를 내지 못함
     LOW_IDENTIFICATION_SCORE = "LOW_IDENTIFICATION_SCORE"  # AI 식별 점수가 OUT_OF_PLACE_MIN_SCORE 미만
     CLASSIFICATION_MISMATCH = "CLASSIFICATION_MISMATCH"    # 사진에서 읽은 분류번호와 후보 청구기호의 분류(강목)가 다름
+    AI_NOT_ELIGIBLE = "AI_NOT_ELIGIBLE"                    # AI가 place_check_eligible=false (또는 둘 다 false)로 보냄
+    REQUIRES_REVIEW = "REQUIRES_REVIEW"                    # AI가 requires_review=true (추가 검토 필요, 2026-12-07)
+    NO_VERIFIED_VALUE = "NO_VERIFIED_VALUE"                # 검사 가능이지만 verified_*·book_copy_id가 모두 null
+
+
+class RescanRequestStatus(StrEnum):
+    """재촬영 요청 1건의 처리 상태 (AI 제안 2026-12-07). 재촬영 필요 여부·대상·종료는 AI가, 상태 관리는 BE가 한다.
+
+    REQUESTED → DISPATCHED → CAPTURED → ANALYZING → ANALYZED → MERGING → RESOLVED / UNRESOLVED
+    FAILED(촬영·통신·분석 실패)·SKIPPED(취소·생략)는 중간 어디서든. 최대 횟수를 넘는 요청은 UNRESOLVED.
+    """
+
+    REQUESTED = "REQUESTED"      # AI가 요청함 (분석·통합 결과에 rescan.requests가 옴)
+    DISPATCHED = "DISPATCHED"    # HW(로봇)에 전달됨
+    CAPTURED = "CAPTURED"        # 재촬영 사진이 올라옴
+    ANALYZING = "ANALYZING"      # 재촬영 사진 AI 분석 중
+    ANALYZED = "ANALYZED"        # 재촬영 사진 분석 끝 (통합 전)
+    MERGING = "MERGING"          # 통합 분석 중
+    RESOLVED = "RESOLVED"        # 요청 목적 해결 (AI 판단)
+    UNRESOLVED = "UNRESOLVED"    # 정상 분석했으나 문제 미해결 (AI 판단)
+    FAILED = "FAILED"            # 촬영·통신·분석 실패
+    SKIPPED = "SKIPPED"          # 요청 취소 또는 생략
+
+
+class MergeTrigger(StrEnum):
+    """통합 분석 결과가 들어온 경로."""
+
+    BE_CALL = "BE_CALL"   # BE가 AI POST /ocr/merge를 호출
+    AI_PUSH = "AI_PUSH"   # AI가 BE로 직접 보냄
 
 
 class CheckScope(StrEnum):

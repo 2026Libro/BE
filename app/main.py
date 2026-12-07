@@ -14,6 +14,7 @@ from app.core.errors import register_exception_handlers
 from app.core.watchdog import run_task_watchdog
 from app.routers import (
     admin,
+    analysis,
     basket,
     books,
     call_ranges,
@@ -59,6 +60,7 @@ app.include_router(shelves.router)
 app.include_router(call_ranges.router)
 app.include_router(scan_sessions.router)
 app.include_router(scan_images.router)
+app.include_router(analysis.router)
 app.include_router(observations.router)
 app.include_router(ocr_match.router)
 app.include_router(verifications.router)

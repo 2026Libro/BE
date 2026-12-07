@@ -35,6 +35,10 @@ class ScanImageRead(BaseModel):
     capture_round: int = Field(description="촬영 차수. 1 = 최초 촬영, 2부터 부분 재촬영")
     parent_image_id: str | None = Field(description="재촬영 기준 사진 ID (최초 촬영이면 null)")
     rescan_request_id: str | None = Field(description="기준 사진 rescan.requests[].request_id (parent_image_id와 함께 식별)")
+    ai_versions: dict[str, Any] | None = Field(default=None, description="AI 분석 버전 (*_version 필드 모음)")
+    ai_timings: dict[str, Any] | None = Field(default=None, description="AI 단계별 처리 시간 (AI timings 그대로)")
+    coverage_verified: bool | None = Field(default=None, description="AI가 사진 속 책을 빠짐없이 검출했다고 검증했는지 "
+                                                                     "(false면 빠진 책이 있을 수 있음)")
 
     @computed_field(description="AI 분석 소요 시간(초) = 결과 저장 시각 − 분석 요청 시각. 백엔드가 AI를 부르지 않았으면 null")
     @property
@@ -166,3 +170,6 @@ class ScanImageRescan(BaseModel):
     rescan_provided: bool = Field(description="AI가 rescan 객체를 보냈는지. false면 미제공(분석 전·실패·이전 형식)")
     rescan: dict[str, Any] | None = Field(description="AI rescan 객체 그대로. 재촬영 필요 여부는 rescan.required 기준")
     rescan_uploads: list[RescanUpload] = Field(description="parent_image_id가 이 사진인 재촬영 사진 (촬영 순)")
+    request_states: list[dict[str, Any]] = Field(
+        default_factory=list, description="이 사진 기준 재촬영 요청의 처리 상태 [{id, request_id, status, status_reason, "
+                                          "target_round}] (자세한 이력은 GET /rescan-requests/{id})")

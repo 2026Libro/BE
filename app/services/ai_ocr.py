@@ -72,3 +72,25 @@ def _iso(value) -> str:
     if value is None:
         return ""
     return (value if value.tzinfo else value.replace(tzinfo=UTC)).isoformat()
+
+
+def call_merge(settings: Settings, payload: dict) -> dict:
+    """[가정 2026-12-07] AI 통합 분석 POST {AI_MERGE_URL} (JSON). 같은 세션·칸 사진들의 개별 분석 결과를 보내고
+    통합 결과(세션 안 도서 객체 tracks 등)를 받는다. 오류 구분은 call_ocr와 같다."""
+    headers = {"Authorization": f"Bearer {settings.ai_ocr_api_key}"} if settings.ai_ocr_api_key else {}
+    try:
+        response = httpx.post(settings.ai_merge_url, json=payload, headers=headers,
+                              timeout=settings.ai_ocr_timeout_seconds)
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise OcrCallError(f"AI 통합 서버 응답 {exc.response.status_code}: {exc.response.text[:200]}",
+                           OcrErrorType.AI_HTTP_ERROR, busy=exc.response.status_code == 503) from exc
+    except httpx.HTTPError as exc:
+        raise OcrCallError(f"AI 통합 서버 연결 실패: {type(exc).__name__} {exc}", OcrErrorType.AI_CONNECTION) from exc
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise OcrCallError(f"AI 통합 응답이 JSON이 아닙니다: {response.text[:200]}") from exc
+    if not isinstance(body, dict):
+        raise OcrCallError("AI 통합 응답이 JSON 객체가 아닙니다.")
+    return body

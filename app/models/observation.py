@@ -65,6 +65,19 @@ class ScanImage(Base):
     capture_round: Mapped[int] = mapped_column(default=1, server_default="1")  # 1 = 최초 촬영, 2부터 재촬영
     parent_image_id: Mapped[str | None] = mapped_column(ForeignKey("scan_images.id"), index=True)  # 재촬영 기준 사진
     rescan_request_id: Mapped[str | None] = mapped_column(String(64))  # 기준 사진 rescan.requests[].request_id
+    # AI 분석 버전·단계별 처리 시간 (AI 응답에서 꺼낸 것, 2026-12-07). 원본은 ai_response에 그대로 있음
+    ai_versions: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    ai_timings: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+
+    @property
+    def coverage_verified(self) -> bool | None:
+        """AI가 사진 속 책을 빠짐없이 검출했다고 검증했는지 (result 또는 rescan의 coverage_verified, 2026-12-07)."""
+        body = self.ai_response if isinstance(self.ai_response, dict) else {}
+        result = body.get("result") if isinstance(body.get("result"), dict) else {}
+        for holder in (result, body, body.get("rescan"), result.get("rescan")):
+            if isinstance(holder, dict) and isinstance(holder.get("coverage_verified"), bool):
+                return holder["coverage_verified"]
+        return None
 
 
 class Observation(Base):
@@ -137,6 +150,11 @@ class Observation(Base):
     def anchor_id(self) -> str | None:
         """AI 분석 결과(result.books[])의 anchor_id. 분석 화면의 책 영역과 이 관측을 잇는다."""
         return (self.raw_payload or {}).get("anchor_id")
+
+    @property
+    def verified_call_number(self) -> str | None:
+        """AI가 검증한 청구기호 (또는 분류기호). 복본 미확정일 때 흐름 검사에 쓴다 (2026-12-07)."""
+        return (self.raw_payload or {}).get("verified_call_number")
 
 
 class ObservationCandidate(Base):

@@ -27,20 +27,32 @@
    - 순서: 엉뚱한 책이 아닌 ORDER 책끼리만 전체 청구기호로 비교 → OUT_OF_ORDER. PLACE 책은 IN_PLACE (순서 미검사).
    - NONE 책: UNIDENTIFIED (NO_AI_CANDIDATE / LOW_IDENTIFICATION_SCORE / CLASSIFICATION_MISMATCH). 앞뒤 책으로 추정하지도 않는다.
    검사 범위가 있는 관측이 하나도 없으면(예전 AI 형식) 1~8의 예전 방식 그대로.
+10. 칸에 현재 통합 결과(merge_results.is_current)가 있으면 그 칸은 관측 대신 통합 도서(book_tracks) 기준으로 판정한다
+    (AI 회신 2026-12-07). 검사 범위는 AI의 order_check_eligible → ORDER, place_check_eligible → PLACE, 둘 다 false면
+    NONE(AI_NOT_ELIGIBLE). AI가 두 값을 안 주면 점수 기준(9번)으로. 청구기호는 verified_call_number 우선.
+    통합 도서와 최초 촬영 관측은 anchor(사진 ID + anchor_id)로 연결해 검증 결과에 판정을 기록한다.
+11. 겹쳐 찍은 사진의 중복(DUPLICATE)은 두 사진의 책이 같은 복본(등록번호)으로 확정됐을 때만 본다.
+    같은 제목·청구기호 복본이 실제로 여러 권 꽂혀 있을 수 있어 청구기호만 같다고 빼지 않는다 (AI 회신 2026-12-07).
+    같은 물리적 도서인지는 AI 통합 결과(book_track_id)로 판단한다.
+12. 엉뚱한 책(OUT_OF_PLACE)은 칸별 배치 기준(범위표) 없이 주변 청구기호 흐름으로만 본 것이라 '의심'이다
+    (place_basis=FLOW). 범위표 기준 확정 오배가는 검증 결과의 location_verdict(MISPLACED_CONFIRMED)로 따로 판정한다.
 
 조회 API는 요청 때마다 계산한다. AI 분석 완료 시점에는 결과를 검증 결과(sequence_status)에 기록하고,
 엉뚱한 책은 관리자 검토(REVIEW_REQUIRED)로 넘겨 알림(OUT_OF_PLACE)이 생긴다.
 """
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from app.core.call_number import class_division, out_of_order, sort_key, split_prefix
 from app.core.enums import CheckScope, ShelfOrderStatus, UnidentifiedReason, WorkflowStatus
-from app.models import Book, BookCopy, Observation, ShelfSlot, VerificationResult
+from app.core.config import get_settings
+from app.models import Book, BookCopy, BookTrack, MergeResult, Observation, ScanImage, ShelfSlot, VerificationResult
 from app.schemas.verification import ShelfOrderCheck, SlotOrderBook, SlotOrderCheck, SlotOrderImage
+from app.services.check_scope import scope_of, shelf_positions
 from app.services.library_import import base_call_number
 from app.services.scan_session import get_session
 
@@ -50,6 +62,20 @@ MAX_OVERLAP = 10          # [가정] 겹쳐 찍은 두 사진에서 겹칠 수 �
 NEIGHBOR_TIE = 0.06       # [가정] 못 정한 책에서 1등과 이만큼 차이 나는 후보까지 앞뒤 책 순서로 골라 본다
 STRONG_EVIDENCE = 0.90    # [가정] AI가 low_ocr_confidence로 표시한 책을 그래도 판단할 1등 후보 최소 점수
 LOW_OCR_CONFIDENCE = "low_ocr_confidence"
+
+
+@dataclass
+class _TrackObs:
+    """통합 도서를 관측처럼 다루기 위한 값 (흐름 검사 코드가 쓰는 속성만). id는 연결된 최초 촬영 관측 ID."""
+
+    id: str | None
+    slot_id: str
+    image_ref: str            # 'MERGE:{통합 ID}' — 화면의 사진 묶음 키
+    check_scope: str
+    check_scope_reason: str | None
+    candidates: list = field(default_factory=list)
+    image_width: int | None = None
+    image_height: int | None = None
 
 
 @dataclass
@@ -88,7 +114,9 @@ def _reference(obs: Observation, identified: str | None, copies: dict[str, BookC
     """(비교할 청구기호, 제목)"""
     if identified and (copy := copies.get(identified)) and copy.call_number:
         return copy.call_number, copy.book.title
-    ranked = sorted((c for c in obs.candidates if c.book_copy_id in copies), key=lambda c: (c.rank, c.book_copy_id))
+    if obs.verified_call_number:   # 새 형식: 복본 미확정 → AI 검증 값만 (후보값으로 대체하지 않음)
+        return obs.verified_call_number, None
+    ranked =sorted((c for c in obs.candidates if c.book_copy_id in copies), key=lambda c: (c.rank, c.book_copy_id))
     if not ranked or not copies[ranked[0].book_copy_id].call_number:
         return None, None
     top = copies[ranked[0].book_copy_id]
@@ -138,16 +166,19 @@ def _infer_from_neighbors(entries: list[_Entry], copies: dict[str, BookCopy]) ->
 
 
 def _same_book(a: SlotOrderBook, b: SlotOrderBook) -> bool:
-    """두 사진에서 본 책이 같은 책인가. 둘 다 복본을 확정했으면 복본으로, 아니면 청구기호(c.N 뗀 값)로 비교."""
-    if a.book_copy_id and b.book_copy_id:
-        return a.book_copy_id == b.book_copy_id
-    return bool(a.call_number and b.call_number) and base_call_number(a.call_number) == base_call_number(b.call_number)
+    """두 사진에서 본 책이 같은 물리적 도서인가: 둘 다 같은 복본(등록번호)으로 확정됐을 때만.
+
+    청구기호(제목)만 같은 복본이 실제로 여러 권 꽂혀 있을 수 있어 청구기호로는 같은 책으로 보지 않는다 (2026-12-07).
+    """
+    return bool(a.book_copy_id and b.book_copy_id) and a.book_copy_id == b.book_copy_id
 
 
 def _overlap(prev: list[_Entry], cur: list[_Entry]) -> int:
     """앞 사진 끝 k권과 다음 사진 앞 k권이 같은 책이면 k (가장 긴 것). 사진 가장자리의 식별 못 한 책은 건너뛰고 맞춘다."""
     a = [e for e in prev if e.book.call_number]
     b = [e for e in cur if e.book.call_number]
+    if any(e.obs.image_ref.startswith("MERGE:") for e in prev + cur):   # 통합 결과는 AI가 이미 같은 책을 합침
+        return 0
     for k in range(min(len(a), len(b), MAX_OVERLAP), 0, -1):
         if all(_same_book(x.book, y.book) for x, y in zip(a[-k:], b[:k])):
             return k
@@ -181,10 +212,65 @@ def _mark_overlaps(entries: list[_Entry]) -> None:
             e.book.duplicate_of = (source.book.duplicate_of or source.obs.id) if source else None
 
 
+def _current_merges(db: Session, session_id: str) -> dict[str, MergeResult]:
+    """칸 ID → 현재 통합 결과 (통합 도서 포함)."""
+    rows = db.scalars(select(MergeResult).where(MergeResult.scan_session_id == session_id,
+                                                MergeResult.is_current.is_(True))
+                      .options(selectinload(MergeResult.tracks)))
+    return {m.slot_id: m for m in rows}
+
+
+def _track_scope(track: BookTrack, call: str | None, has_copy: bool) -> tuple[str, str | None]:
+    """사진 검출 객체와 같은 규칙 (check_scope.scope_of). 통합 도서는 새 형식만 있으므로 항상 AI 값 기준."""
+    item = {**(track.raw or {}), "identification_score": track.identification_score,
+            "place_check_eligible": track.place_check_eligible, "order_check_eligible": track.order_check_eligible,
+            "verified_call_number": track.verified_call_number,
+            "verified_classification": track.verified_classification}
+    return scope_of(item, call, get_settings(), has_copy=has_copy)
+
+
+def _with_tracks(db: Session, entries: list[_Entry], merges: dict[str, MergeResult], observations: list[Observation],
+                 copies: dict[str, BookCopy], position: dict[str, Any]) -> list[_Entry]:
+    """통합 결과가 있는 칸의 통합 도서를 흐름 순서(칸 순서 → 칸 안 순번)에 끼워 넣는다."""
+    image_ids = {a["image_id"] for m in merges.values() for t in m.tracks for a in t.anchors}
+    first_round = dict(db.execute(select(ScanImage.id, ScanImage.image_ref).where(
+        ScanImage.id.in_(image_ids), ScanImage.capture_round == 1)).all()) if image_ids else {}
+    by_anchor = {(o.image_ref, o.anchor_id): o.id for o in observations if o.anchor_id}
+    by_slot: dict[str, list[_Entry]] = defaultdict(list)
+    for e in entries:
+        by_slot[e.obs.slot_id].append(e)
+    for slot_id, merge in merges.items():
+        positions = shelf_positions([t.raw or {} for t in merge.tracks])   # spatial_order → order
+        tracks = [t for _, t in sorted(zip(positions, merge.tracks), key=lambda p: p[0])] if positions else \
+            sorted(merge.tracks, key=lambda t: (t.order is None, t.order or 0, t.id))
+        for i, t in enumerate(tracks, start=1):
+            copy = copies.get(t.book_copy_id) if t.book_copy_id and t.holding_confirmed is not False else None
+            # 확정 복본 → AI 검증 값. 후보값(call_number_candidate 등)으로 대체하지 않는다 (AI 요청 2026-12-07)
+            call = (copy.call_number if copy else None) or t.verified_call_number or t.verified_classification
+            scope, reason = _track_scope(t, call, has_copy=copy is not None)
+            linked = next((by_anchor[(first_round[a["image_id"]], a["anchor_id"])] for a in t.anchors
+                           if a["image_id"] in first_round and (first_round[a["image_id"]], a["anchor_id"]) in by_anchor),
+                          None)
+            usable = scope != CheckScope.NONE
+            title = copy.book.title if copy and usable else None
+            proxy = _TrackObs(id=linked, slot_id=slot_id, image_ref=f"MERGE:{merge.id}", check_scope=scope,
+                              check_scope_reason=reason)
+            book = SlotOrderBook(
+                order=i if positions else (t.order or i), observation_id=linked, anchor_id=(t.anchors[0]["anchor_id"] if t.anchors else None),
+                track_id=t.book_track_id, book_copy_id=copy.id if copy else None,
+                call_number=call if usable else None,
+                title=title if isinstance(title, str) else None, bbox=None, check_scope=scope,
+                status=ShelfOrderStatus.IN_ORDER if usable and call else ShelfOrderStatus.UNIDENTIFIED)
+            by_slot[slot_id].append(_Entry(proxy, book, held=not usable))
+    ordered_slots = sorted(by_slot, key=lambda s_: (position.get(s_, 0), s_))
+    return [e for s_ in ordered_slots for e in by_slot[s_]]
+
+
 def _evaluate(db: Session, session_id: str) -> list[_Entry]:
     """서가 한 줄 순서로 정렬한 관측과 판정."""
     observations = _latest_observations(db, session_id)
-    if not observations:
+    merges = _current_merges(db, session_id)
+    if not observations and not merges:
         return []
     identified = dict(db.execute(
         select(VerificationResult.observation_id, VerificationResult.book_copy_id)
@@ -192,17 +278,23 @@ def _evaluate(db: Session, session_id: str) -> list[_Entry]:
     copy_ids = {c for c in identified.values() if c} | {c.book_copy_id for o in observations for c in o.candidates}
     copies = {c.id: c for c in db.scalars(
         select(BookCopy).where(BookCopy.id.in_(copy_ids)).options(selectinload(BookCopy.book).load_only(Book.title)))}
+    track_copy_ids = {t.book_copy_id for m in merges.values() for t in m.tracks if t.book_copy_id}
+    if track_copy_ids - set(copies):
+        copies |= {c.id: c for c in db.scalars(select(BookCopy).where(BookCopy.id.in_(track_copy_ids - set(copies)))
+                                               .options(selectinload(BookCopy.book).load_only(Book.title)))}
     position = dict(db.execute(select(ShelfSlot.id, ShelfSlot.position)
-                               .where(ShelfSlot.id.in_({o.slot_id for o in observations}))).all())
+                               .where(ShelfSlot.id.in_({o.slot_id for o in observations} | set(merges)))).all())
     image_start: dict[str, object] = {}
     for o in observations:
         image_start[o.image_ref] = min(image_start.get(o.image_ref, o.captured_at), o.captured_at)
 
     observations.sort(key=lambda o: (position.get(o.slot_id, 0), o.slot_id, image_start[o.image_ref], o.image_ref,
                                      o.order, o.id))
-    scoped = any(o.check_scope for o in observations)
+    scoped = bool(merges) or any(o.check_scope for o in observations)
     entries = []
     for obs in observations:
+        if obs.slot_id in merges:   # 통합 결과가 있는 칸은 아래에서 통합 도서로
+            continue
         below = obs.check_scope == CheckScope.NONE
         held = below or _weak_evidence(obs, identified.get(obs.id), copies)
         call_number, title = (None, None) if held else _reference(obs, identified.get(obs.id), copies)
@@ -213,9 +305,12 @@ def _evaluate(db: Session, session_id: str) -> list[_Entry]:
             check_scope=obs.check_scope,
             status=ShelfOrderStatus.IN_ORDER if call_number else ShelfOrderStatus.UNIDENTIFIED), held=held))
 
+    if merges:
+        entries = _with_tracks(db, entries, merges, observations, copies, position)
     if not scoped:   # 새 AI 형식은 후보 추정을 하지 않는다 (기준 미달은 미확인 + 재촬영)
         _infer_from_neighbors(entries, copies)
-    _mark_overlaps(entries)
+    if not scoped:   # 새 AI 형식: 같은 물리적 도서인지는 AI 통합 결과(book_track_id)로만 판단 (2026-12-07)
+        _mark_overlaps(entries)
     for e in entries:
         if e.book.status is ShelfOrderStatus.UNIDENTIFIED:   # 겹친 구간이라 DUPLICATE가 된 책은 제외
             e.book.unidentified_reason = (UnidentifiedReason(e.obs.check_scope_reason or "LOW_IDENTIFICATION_SCORE")
@@ -237,6 +332,7 @@ def _evaluate(db: Session, session_id: str) -> list[_Entry]:
         mine = class_division(known[i].book.call_number, OUT_OF_PLACE_DIGITS)
         far = bool(neighbors) and all(class_division(n, OUT_OF_PLACE_DIGITS) != mine for n in neighbors)
         known[i].book.status = ShelfOrderStatus.OUT_OF_PLACE if far else ShelfOrderStatus.OUT_OF_ORDER
+        known[i].book.place_basis = "FLOW" if far else None
         known[i].book.neighbors = neighbors
     return entries
 
@@ -260,6 +356,7 @@ def _judge_scoped(known: list[_Entry]) -> None:
         mine = class_division(pool[i].book.call_number, OUT_OF_PLACE_DIGITS)
         if neighbors and all(class_division(n, OUT_OF_PLACE_DIGITS) != mine for n in neighbors):
             pool[i].book.status = ShelfOrderStatus.OUT_OF_PLACE
+            pool[i].book.place_basis = "FLOW"
             pool[i].book.neighbors = neighbors
     # 2) 순서: 엉뚱한 책이 아닌 ORDER 책끼리 전체 청구기호로 (복본 기호는 보지 않음)
     ordered = [e for e in pool if e.obs.check_scope == CheckScope.ORDER
@@ -288,8 +385,10 @@ def _slot_result(session_id: str, slot_id: str, entries: list[_Entry]) -> SlotOr
     for image_ref, group in by_image.items():
         books = [e.book for e in group]
         first = group[0].obs
+        merged = image_ref.startswith("MERGE:")
         images.append(SlotOrderImage(
-            image_ref=image_ref, image_url=f"/observations/{first.id}/image", image_width=first.image_width,
+            image_ref=image_ref, image_url=None if merged else f"/observations/{first.id}/image",
+            merge_result_id=image_ref.removeprefix("MERGE:") if merged else None, image_width=first.image_width,
             image_height=first.image_height, out_of_order_count=_count(books, ShelfOrderStatus.OUT_OF_ORDER),
             out_of_place_count=_count(books, ShelfOrderStatus.OUT_OF_PLACE), books=books))
     return SlotOrderCheck(
@@ -322,7 +421,7 @@ def record_sequence(db: Session, session_id: str) -> int:
     이미 다른 처리(재관측 대기·검토·승인)가 걸린 결과의 workflow는 바꾸지 않는다. 엉뚱한 책 수를 돌려준다.
     commit은 호출한 쪽이 한다.
     """
-    entries = {e.obs.id: e for e in _evaluate(db, session_id)}
+    entries = {e.obs.id: e for e in _evaluate(db, session_id) if e.obs.id}
     if not entries:
         return 0
     flagged = 0
@@ -331,7 +430,7 @@ def record_sequence(db: Session, session_id: str) -> int:
         v.sequence_status = book.status
         if book.status is ShelfOrderStatus.OUT_OF_PLACE:
             flagged += 1
-            note = f"청구기호 흐름 이탈: {book.call_number} (앞뒤 {' / '.join(book.neighbors)})"
+            note = f"청구기호 흐름 이탈 (의심, 배치 기준 확인 필요): {book.call_number} (앞뒤 {' / '.join(book.neighbors)})"
             v.note = f"{v.note}; {note}" if v.note else note
             if v.workflow_status is None:
                 v.workflow_status = WorkflowStatus.REVIEW_REQUIRED

@@ -4,6 +4,14 @@
 """
 from app.db.base import Base
 from app.models.admin import AdminAction, Alert
+from app.models.analysis import (
+    BookTrack,
+    DetectedBook,
+    IdentificationCandidate,
+    MergeResult,
+    RescanRequest,
+    RescanRequestEvent,
+)
 from app.models.book import Book, BookCopy, BookLocation, BookLocationHistory
 from app.models.device import DeviceCredential
 from app.models.observation import Observation, ObservationCandidate, ScanImage, ScanSession, VerificationResult
@@ -15,6 +23,12 @@ __all__ = [
     "AdminAction",
     "Alert",
     "BasketItem",
+    "BookTrack",
+    "DetectedBook",
+    "IdentificationCandidate",
+    "MergeResult",
+    "RescanRequest",
+    "RescanRequestEvent",
     "Book",
     "BookCopy",
     "BookLocation",
